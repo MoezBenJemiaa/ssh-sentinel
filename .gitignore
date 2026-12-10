@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local state and user data (never commit evidence or uploads)
+sentinel_settings.json
+sentinel_settings.tmp
+data/uploads/
+data/live_demo.log
+data/*.mmdb
+data/geoip/*.mmdb
+
+# Generated output (example artefacts are kept explicitly; new runs are ignored)
+reports/generated/*
+!reports/generated/.gitkeep
+!reports/generated/example_report.*
+!reports/generated/example_alerts.json
+!reports/generated/example_statistics.csv
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

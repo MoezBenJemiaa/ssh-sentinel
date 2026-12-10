@@ -1,0 +1,51 @@
+Run started:2026-12-08 19:45:54.250920+00:00
+
+Test results:
+>> Issue: [B105:hardcoded_password_string] Possible hardcoded password: 'failed_password'
+   Severity: Low   Confidence: Medium
+   CWE: CWE-259 (https://cwe.mitre.org/data/definitions/259.html)
+   More Info: https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html
+   Location: .\core\enums.py:11:22
+10	
+11	    FAILED_PASSWORD = "failed_password"
+12	    FAILED_PASSWORD_INVALID_USER = "failed_password_invalid_user"
+
+--------------------------------------------------
+>> Issue: [B105:hardcoded_password_string] Possible hardcoded password: 'failed_password_invalid_user'
+   Severity: Low   Confidence: Medium
+   CWE: CWE-259 (https://cwe.mitre.org/data/definitions/259.html)
+   More Info: https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html
+   Location: .\core\enums.py:12:35
+11	    FAILED_PASSWORD = "failed_password"
+12	    FAILED_PASSWORD_INVALID_USER = "failed_password_invalid_user"
+13	    FAILED_PUBLICKEY = "failed_publickey"
+
+--------------------------------------------------
+>> Issue: [B105:hardcoded_password_string] Possible hardcoded password: 'accepted_password'
+   Severity: Low   Confidence: Medium
+   CWE: CWE-259 (https://cwe.mitre.org/data/definitions/259.html)
+   More Info: https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html
+   Location: .\core\enums.py:15:24
+14	    FAILED_OTHER = "failed_other"
+15	    ACCEPTED_PASSWORD = "accepted_password"
+16	    ACCEPTED_PUBLICKEY = "accepted_publickey"
+
+--------------------------------------------------
+
+Code scanned:
+	Total lines of code: 4758
+	Total lines skipped (#nosec): 0
+	Total potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 1
+
+Run metrics:
+	Total issues (by severity):
+		Undefined: 0
+		Low: 3
+		Medium: 0
+		High: 0
+	Total issues (by confidence):
+		Undefined: 0
+		Low: 0
+		Medium: 3
+		High: 0
+Files skipped (0):

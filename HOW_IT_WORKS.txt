@@ -1,0 +1,1124 @@
+===============================================================================
+                    SSH SENTINEL - HOW IT WORKS (COMPLETE GUIDE)
+            SSH Intrusion Detection & Monitoring System - plain-text edition
+===============================================================================
+
+This file explains, step by step and with diagrams, how every essential part of
+SSH Sentinel works: what goes in, what happens inside, and what comes out.
+No prior knowledge of the code is needed. Read it top to bottom, or jump to a
+section with your editor's search (Ctrl+F) using the section number, e.g. "[7]".
+
+CONTENTS
+  [1]  What SSH Sentinel is (in one minute)
+  [2]  The big picture (architecture diagram)
+  [3]  Project map: what every folder and file does
+  [4]  The journey of one analysis, step by step
+  [5]  Step A - Input validation
+  [6]  Step B - Evidence integrity (SHA-256)
+  [7]  Step C - The log parser
+  [8]  The data models (LogEntry, Alert, ParseStatistics)
+  [9]  Step D - The detection engine
+  [10] Detector 1 - Brute force (sliding window)
+  [11] Detector 2 - Username enumeration
+  [12] Detector 3 - Potential account compromise
+  [13] Optional detector - Machine learning (IsolationForest)
+  [14] Severity levels and the overall security status
+  [15] Step E - Statistics (pandas)
+  [16] Step F - Reports and exports
+  [17] The dashboard (Streamlit) - pages and how it stays fast
+  [18] The command-line interface (CLI)
+  [19] Live monitoring (tail -f mode)
+  [20] Optional geolocation (GeoLite2)
+  [21] Configuration and default values
+  [22] Security measures built into the code
+  [23] Tests and quality checks
+  [24] Worked example: real results on SSH_2k.log
+  [25] Limitations you must keep in mind
+  [26] Quick-start cheat sheet
+  [27] Glossary
+
+
+===============================================================================
+[1] WHAT SSH SENTINEL IS (IN ONE MINUTE)
+===============================================================================
+
+Every Linux server running SSH writes a line to a log file each time someone
+tries to log in. Attackers on the internet constantly try to guess passwords.
+Those attempts leave traces such as:
+
+    Dec 10 06:55:48 LabSZ sshd[24200]: Failed password for root from
+    183.62.140.253 port 38926 ssh2
+
+SSH Sentinel READS such log files (it never connects to anything), turns each
+line into structured data, applies detection rules, and shows the results to a
+security analyst through:
+
+    * a web dashboard (8 pages, dark SOC style),
+    * a command-line tool (main.py),
+    * professional reports (HTML + Markdown) and exports (JSON + CSV).
+
+It answers four questions:
+
+    1. WHO is attacking?             -> source IP addresses
+    2. HOW are they attacking?       -> brute force, username guessing
+    3. DID anyone get in?            -> success after failures (CRITICAL)
+    4. CAN I PROVE the evidence?     -> SHA-256 hash of the original file
+
+It is strictly DEFENSIVE: offline, read-only, and it NEVER blocks anyone
+automatically. A human analyst always decides what to do.
+
+
+===============================================================================
+[2] THE BIG PICTURE (ARCHITECTURE DIAGRAM)
+===============================================================================
+
+There are two "front doors" (the CLI and the dashboard). Both go through the
+SAME pipeline, so they always produce the same results.
+
+    +--------------------------+          +--------------------------------+
+    |   COMMAND LINE (CLI)     |          |   WEB DASHBOARD (Streamlit)    |
+    |   main.py                |          |   app.py + dashboard/*.py      |
+    |   analyze/report/hash/   |          |   8 pages, charts, filters     |
+    |   monitor                |          |                                |
+    +------------+-------------+          +---------------+----------------+
+                 |                                        |
+                 +-------------------+--------------------+
+                                     |
+                                     v
+    +-----------------------------------------------------------------------+
+    |                 SHARED PIPELINE   core/pipeline.py                     |
+    |                                                                        |
+    |   analyze_file(path, config)                                           |
+    |                                                                        |
+    |   [A] validate --> [B] hash --> [C] parse --> [D] detect --> [E] stats |
+    |                                                    |                   |
+    |                                                    +--> (optional ML)  |
+    +-----------------------------------+-----------------------------------+
+                                        |
+                                        v
+                              +-------------------+
+                              |  AnalysisResult   |   <- one object holding
+                              |  (everything)     |      all the results
+                              +---------+---------+
+                                        |
+              +-------------------------+-------------------------+
+              v                         v                         v
+     +----------------+       +------------------+       +-----------------+
+     | console output |       | dashboard pages  |       | reports/exports |
+     | (CLI)          |       | (charts, tables) |       | HTML, MD, JSON, |
+     +----------------+       +------------------+       | CSV, PNG charts |
+                                                         +-----------------+
+
+LAYERS (each layer only depends on the layers below it):
+
+    +-----------------------------------------------------------+
+    | PRESENTATION   main.py, app.py, dashboard/                 |  what you see
+    +-----------------------------------------------------------+
+    | ORCHESTRATION  core/pipeline.py, reports/, analysis/       |  glue + output
+    +-----------------------------------------------------------+
+    | DOMAIN         core/parser, core/models, core/enums,       |  the "brain"
+    |                core/detection_engine, detectors/           |
+    +-----------------------------------------------------------+
+
+Why this matters: the detection "brain" knows nothing about Streamlit or the
+command line. You could replace the dashboard tomorrow and the detection would
+not change at all.
+
+
+===============================================================================
+[3] PROJECT MAP: WHAT EVERY FOLDER AND FILE DOES
+===============================================================================
+
+ssh-sentinel/
+|
+|-- app.py                  Starts the dashboard. Only navigation + wiring.
+|-- main.py                 The command-line tool (analyze/report/hash/monitor).
+|-- config.py               All paths, default thresholds, settings validation.
+|-- requirements.txt        Python packages to install.
+|-- pyproject.toml          Tool settings (pytest, ruff, bandit, coverage).
+|-- README.md               Full user documentation.
+|-- HOW_IT_WORKS.txt        This file.
+|
+|-- core/                   THE BRAIN (no UI code here)
+|   |-- enums.py            Lists of named values: EventType, Severity, RuleType.
+|   |-- models.py           Data shapes: LogEntry, Alert, ParseStatistics.
+|   |-- parser.py           Turns raw log lines into LogEntry objects.
+|   |-- detection_engine.py Runs all detectors, merges and sorts alerts.
+|   |-- integrity.py        SHA-256 hashing of the evidence file.
+|   |-- validation.py       Checks files, uploads, numbers, IPs.
+|   `-- pipeline.py         The shared "analyze_file" function.
+|
+|-- detectors/              THE DETECTION RULES
+|   |-- base.py             The abstract "Detector" template all rules follow.
+|   |-- brute_force.py      Rule 1: too many failures in a time window.
+|   |-- user_enumeration.py Rule 2: too many different usernames tried.
+|   |-- compromise.py       Rule 3: a success right after failures (CRITICAL).
+|   `-- anomaly_detector.py Optional ML: IsolationForest outlier detection.
+|
+|-- analysis/               NUMBERS AND PICTURES
+|   |-- statistics.py       pandas calculations (top IPs, hourly, heatmap...).
+|   `-- visualizations.py   matplotlib PNG charts for the reports.
+|
+|-- reports/                OUTPUT DOCUMENTS
+|   |-- report.py           Builds the Markdown and HTML reports.
+|   |-- exporters.py        JSON and CSV exports.
+|   |-- templates/report.html  HTML layout of the report.
+|   |-- charts/             Generated PNG charts.
+|   `-- generated/          Generated reports (example_* files are kept).
+|
+|-- dashboard/              THE WEB INTERFACE
+|   |-- overview.py         Page 1: KPIs and main charts.
+|   |-- log_explorer.py     Page 2: upload, search, filter, export events.
+|   |-- threats.py          Page 3: all alerts, filters, ML tab.
+|   |-- ip_investigation.py Page 4: deep dive on one IP address.
+|   |-- analytics.py        Page 5: eight interactive charts.
+|   |-- reports.py          Page 6: generate/download reports, SHA-256.
+|   |-- live_monitor.py     Page 7: follow a growing log file live.
+|   |-- settings.py         Page 8: thresholds and options.
+|   |-- components.py       Reusable cards, badges, alert boxes (HTML-escaped).
+|   |-- charts.py           Plotly interactive charts.
+|   |-- state.py            Session memory + cached analysis.
+|   `-- styles.css          The dark theme.
+|
+|-- monitoring/file_monitor.py   Reads only NEW lines of a growing file.
+|-- enrichment/geoip.py          Optional offline country lookup.
+|-- security/                    Bandit report + security notes.
+|-- tests/                       147 automated tests.
+|-- data/                        SSH_2k.log (Loghub), synthetic sample, uploads.
+|-- docs/                        Architecture, methodology, critical analysis.
+`-- scripts/                     Helpers: run dashboard, run full analysis,
+                                 generate synthetic log, simulate a live log.
+
+
+===============================================================================
+[4] THE JOURNEY OF ONE ANALYSIS, STEP BY STEP
+===============================================================================
+
+When you run   python main.py analyze --input data/SSH_2k.log
+or open the dashboard, this is exactly what happens:
+
+  data/SSH_2k.log
+        |
+        v
+  +-----------+   Is it a real file? Allowed type (.log/.txt)? Not too big?
+  | A VALIDATE|-- NO --> clear error message, exit code 4, nothing else runs
+  +-----+-----+
+        | YES
+        v
+  +-----------+   Read the file in 64 KiB blocks, compute SHA-256,
+  | B HASH    |   record name, size, dates, configuration  ==> FileEvidence
+  +-----+-----+
+        |
+        v
+  +-----------+   Read line by line (generator), recognise SSH events,
+  | C PARSE   |   count recognised / ignored / error lines   ==> LogEntry list
+  +-----+-----+                                                + ParseStatistics
+        |
+        v
+  +-----------+   Brute force + Enumeration + Compromise rules,
+  | D DETECT  |   remove duplicates, sort by severity        ==> DetectionResult
+  +-----+-----+
+        |
+        v
+  +-----------+   Build a pandas table, compute totals, top IPs,
+  | E STATS   |   hourly distribution, status...             ==> SummaryStatistics
+  +-----+-----+
+        |
+        v
+  +-----------+   (only if enabled) IsolationForest on per-IP behaviour,
+  | ML option |   compared with rule results                 ==> ml_alerts
+  +-----+-----+
+        |
+        v
+  AnalysisResult  -->  printed (CLI)  /  displayed (dashboard)  /  reported
+
+Note the ORDER: the file is hashed BEFORE it is parsed. In forensics you
+fingerprint evidence first, so you can later prove it was not altered.
+
+
+===============================================================================
+[5] STEP A - INPUT VALIDATION   (core/validation.py)
+===============================================================================
+
+Nothing is trusted. Before any work, the input is checked:
+
+    CHECK                                  IF IT FAILS
+    -------------------------------------  ------------------------------------
+    A path was given                       "No input file was provided."
+    The file exists                        "Input file not found: X"
+    It is a regular file (not a folder)    "Input path is not a regular file"
+    Extension is allowed:                  "Unsupported file type"
+       .log  .txt  (none, e.g. "secure")
+       rotated logs like auth.log.1
+    Size <= 2 GiB (analysis)               "File is too large"
+    Size <= 200 MiB (dashboard upload)     "Upload exceeds the 200 MiB limit"
+
+UPLOADS get extra protection:
+
+    "../../etc/passwd"   --sanitize-->  "passwd"     (folders stripped)
+    "my log (1).log"     --sanitize-->  "my_log_1_.log"
+    Then the file is saved ONLY inside data/uploads/ and the final path is
+    re-checked to be inside that folder (protection against path traversal).
+
+Numbers (thresholds, year, refresh time) are checked against min/max ranges.
+Invalid settings are refused with a clear message instead of crashing.
+
+
+===============================================================================
+[6] STEP B - EVIDENCE INTEGRITY: SHA-256   (core/integrity.py)
+===============================================================================
+
+A SHA-256 hash is a 64-character "fingerprint" of a file. Change ONE byte and
+the fingerprint changes completely.
+
+    SSH_2k.log ---> [read 64 KiB] [read 64 KiB] [read 64 KiB] [last part]
+                         |             |             |            |
+                         +------+------+------+------+------------+
+                                v
+                         hashlib.sha256().update(block) ... (repeated)
+                                v
+          1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f
+
+Reading in blocks means even a huge file never needs to fit in memory.
+
+What is recorded (FileEvidence):
+    - file NAME only (never your full personal folder path)
+    - size in bytes and human form (e.g. 219.94 KiB)
+    - last-modified time
+    - analysis time
+    - the detection configuration used
+
+How to verify later:
+    python main.py hash --input data/SSH_2k.log --verify <the 64-char hash>
+    -> "Integrity check: MATCH"    (exit code 0)
+    -> "Integrity check: MISMATCH" (exit code 3)
+
+The comparison uses hmac.compare_digest (a constant-time comparison, a good
+security habit).
+
+
+===============================================================================
+[7] STEP C - THE LOG PARSER   (core/parser.py)
+===============================================================================
+
+7.1  Anatomy of one log line
+-----------------------------
+
+  Dec 10 06:55:48 LabSZ sshd[24200]: Failed password for root from 183.62.140.253 port 38926 ssh2
+  \_____________/ \___/ \__/ \___/   \________________________________________________________/
+     timestamp    host  proc  PID                          message
+                                          |
+                     the message is then matched against SSH patterns:
+                                          v
+         Failed password for  root  from  183.62.140.253  port  38926
+                              \__/        \____________/        \___/
+                            username        source IP           port
+
+7.2  How a line is processed (decision diagram)
+-----------------------------------------------
+
+                     read one line
+                           |
+             empty or starts with "#" ?  --YES-->  IGNORED
+                           | NO
+        matches syslog header (Mon DD HH:MM:SS host proc[pid]:)?
+        or ISO header (2024-03-01T10:00:00 host proc[pid]:)?
+                 |                                  |
+                 NO                                YES
+                 v                                  v
+            PARSE ERROR                 is the timestamp valid?
+         (e.g. "garbage text")          (month exists, day <= 31,
+                                         hour <= 23, Feb 29 only in
+                                         leap years ...)
+                                           |              |
+                                           NO            YES
+                                           v              v
+                                      PARSE ERROR   is the process sshd /
+                                                    sshd-session / sshd-auth?
+                                                       |            |
+                                                       NO          YES
+                                                       v            v
+                                                   IGNORED    does the message
+                                                  (e.g. CRON)  match an SSH
+                                                               event pattern?
+                                                                |          |
+                                                                NO        YES
+                                                                v          v
+                                                            IGNORED   RECOGNISED
+                                                                      -> LogEntry
+
+  The parser NEVER crashes: every line ends in exactly one of the three boxes.
+  Rule that always holds:   total = recognised + ignored + errors
+
+7.3  The 16 event types it recognises   (core/enums.py -> EventType)
+--------------------------------------------------------------------
+
+  Counted as AUTHENTICATION ATTEMPTS:
+    FAILED_PASSWORD                "Failed password for root from ..."
+    FAILED_PASSWORD_INVALID_USER   "Failed password for invalid user bob ..."
+    FAILED_PUBLICKEY               "Failed publickey for git from ..."
+    FAILED_OTHER                   "Failed none / keyboard-interactive ..."
+    ACCEPTED_PASSWORD              "Accepted password for curi from ..."
+    ACCEPTED_PUBLICKEY             "Accepted publickey for alice from ..."
+    ACCEPTED_OTHER                 "Accepted keyboard-interactive/pam ..."
+
+  Context events (recorded, but NOT counted again as attempts):
+    INVALID_USER                   "Invalid user webmaster from ..."
+    PAM_AUTH_FAILURE               "pam_unix(sshd:auth): authentication failure"
+    TOO_MANY_FAILURES              "Disconnecting: Too many authentication ..."
+    BREAK_IN_ATTEMPT               "reverse mapping ... POSSIBLE BREAK-IN ATTEMPT!"
+    CONNECTION_CLOSED              "Connection closed by ..."
+    DISCONNECT                     "Received disconnect from ..."
+    NO_IDENTIFICATION              "Did not receive identification string ..."
+    SESSION_OPENED / SESSION_CLOSED  "session opened/closed for user ..."
+
+  Why not count PAM failures as attempts? Because sshd writes BOTH a PAM line
+  AND a "Failed password" line for the SAME attempt. Counting both would
+  double the numbers. One attempt = one Failed/Accepted line.
+
+7.4  The missing-year problem
+-----------------------------
+
+  Syslog lines say "Dec 10 06:55:48" - there is NO YEAR.
+  SSH Sentinel uses an explicit, configurable year:
+
+      default = 2024   (chosen because it is a leap year, so a real
+                        "Feb 29" line is accepted instead of rejected)
+
+      change it:  CLI  --year 2017     Dashboard  Settings > Log file year
+
+  Year rollover: if the log goes from December to January, the year is
+  increased automatically:
+
+      Dec 31 23:59:59  -> 2023-12-31 23:59:59
+      Jan  1 00:00:01  -> 2024-01-01 00:00:01   (year + 1 detected)
+
+7.5  "message repeated N times"
+-------------------------------
+
+  Syslog sometimes compresses identical lines:
+     message repeated 5 times: [ Failed password for root from 1.2.3.4 ... ]
+  That is FIVE real failed attempts, so the parser creates 5 events
+  (capped at 10,000 for safety). The line itself counts once as "recognised".
+
+7.6  Why a "generator"?
+-----------------------
+
+  A generator hands out one line at a time instead of loading the whole file:
+
+      file on disk  ==> line 1 -> parse -> yield entry
+                        line 2 -> parse -> yield entry
+                        line 3 -> ...
+  Memory use for READING stays tiny, whatever the file size.
+
+7.7  Parsing statistics kept
+----------------------------
+      total_lines, recognized_lines, ignored_lines, parse_errors,
+      events_emitted, count per event type, first and last timestamp,
+      and up to 25 sample errors (line number + reason) for review.
+
+
+===============================================================================
+[8] THE DATA MODELS   (core/models.py)
+===============================================================================
+
+These are the "shapes" of data that move through the system. They are
+dataclasses; LogEntry and Alert are FROZEN (cannot be modified after
+creation), so no part of the program can accidentally corrupt them.
+
+  +------------------- LogEntry (one SSH event) -------------------+
+  | timestamp     2024-12-10 06:55:48                              |
+  | event_type    EventType.FAILED_PASSWORD                        |
+  | source_ip     "183.62.140.253"   (validated with ipaddress)    |
+  | username      "root"                                           |
+  | port          38926                                            |
+  | pid           24200                                            |
+  | hostname      "LabSZ"                                          |
+  | auth_method   "password"                                       |
+  | invalid_user  False                                            |
+  | is_repeat     False                                            |
+  | line_number   12                                               |
+  | raw_line      the original text (kept for evidence)            |
+  +----------------------------------------------------------------+
+     helpers: is_failure, is_success, is_auth_attempt, to_dict()
+
+  +-------------------- Alert (one finding) -----------------------+
+  | alert_id            "BF-78DB1BF147"                            |
+  | rule                RuleType.BRUTE_FORCE                       |
+  | severity            Severity.HIGH                              |
+  | source_ip           "183.62.140.253"                           |
+  | event_count         286                                        |
+  | start_time/end_time first and last suspicious event            |
+  | description         human-readable explanation                 |
+  | recommended_action  what the analyst should check              |
+  | usernames           accounts involved                          |
+  | details             extra numbers (peak, rate, threshold...)   |
+  +----------------------------------------------------------------+
+
+  The alert_id is DETERMINISTIC:
+     prefix + first 10 hex chars of SHA-256(rule | ip | start | end)
+     BF = brute force, UE = user enumeration, AC = account compromise,
+     ML = machine learning.
+  Same attack -> same ID on every run. That makes duplicates easy to remove
+  and lets you compare reports from different days.
+
+
+===============================================================================
+[9] STEP D - THE DETECTION ENGINE   (core/detection_engine.py)
+===============================================================================
+
+All detectors follow the same template (an abstract base class, detectors/
+base.py). Each one must provide ONE method:
+
+        detect(entries) -> list of Alerts
+
+The engine runs them all on the same list of entries:
+
+                         list of LogEntry
+                                |
+        +-----------------------+-----------------------+
+        v                       v                       v
+  BruteForceDetector   UserEnumerationDetector   CompromiseDetector
+        |                       |                       |
+        +-----------+-----------+-----------+-----------+
+                    v                       |
+             all alerts together            |  if a detector crashes, the error
+                    |                       |  is logged and recorded; the
+                    v                       |  others still run
+         remove duplicates (same alert_id)  |
+                    |
+                    v
+         sort: CRITICAL > HIGH > MEDIUM > LOW, then by start time
+                    |
+                    v
+             DetectionResult
+             - alerts (sorted)       - counts by severity / by rule
+             - detectors_run         - suspicious_ips
+             - detector_errors       - duplicates_removed
+
+Adding a new rule later = write a new class with detect(), register it.
+Nothing else in the program has to change.
+
+Before any rule runs, entries are grouped PER SOURCE IP and sorted by time:
+
+     all events  ---group by IP--->  203.0.113.5 : [e1, e4, e9, ...]
+                                     198.51.100.4: [e2, e3, ...]
+                                     ...
+
+
+===============================================================================
+[10] DETECTOR 1 - BRUTE FORCE (SLIDING WINDOW)   (detectors/brute_force.py)
+===============================================================================
+
+QUESTION: Did one IP produce at least N failed logins within T minutes?
+DEFAULT:  N = 5 failures, T = 10 minutes.
+
+HOW: a "sliding window" implemented with collections.deque (a list that is
+fast to add to on the right and remove from on the left).
+
+Example with N = 5, T = 10 min, failures from one IP at these minutes:
+
+   time (min):  0    2    4    6    8   ...   30   31   32
+   failures :   x    x    x    x    x          x    x    x
+
+   step  new failure  window after removing items older than 10 min  size
+   ----  -----------  ---------------------------------------------  ----
+    1     t=0          [0]                                             1
+    2     t=2          [0,2]                                           2
+    3     t=4          [0,2,4]                                         3
+    4     t=6          [0,2,4,6]                                       4
+    5     t=8          [0,2,4,6,8]                                     5  <- ALERT
+    6     t=30         [30]        (0..8 are > 10 min old: removed)    1
+    7     t=31         [30,31]                                         2
+    8     t=32         [30,31,32]                                      3  no alert
+
+   Picture of the window sliding along time:
+
+        0    2    4    6    8                    30   31   32
+        x----x----x----x----x                    x----x----x
+        [=========10 min=========]  -> 5 inside   [===10 min===] -> 3 inside
+                 ALERT                                no alert
+
+MERGING: one long attack should give ONE alert, not hundreds. If the window
+still overlaps the current incident, the incident is EXTENDED instead of
+creating a new alert:
+
+   failures:  x x x x x x x x x x x x x ...........(gap)........ x x x x x x
+              |<------ incident 1 (1 alert) ------->|            |<- inc. 2 ->|
+
+Each IP is processed once from start to end -> very fast (linear time).
+
+SEVERITY:
+    HIGH    if failures >= 5 x N                         (e.g. >= 25)
+         or failures >= 2 x N against root/admin/administrator (e.g. >= 10)
+    MEDIUM  otherwise
+
+WHAT COUNTS: only real failed attempts (FAILED_* events). "Invalid user" and
+PAM lines are not counted again (no double counting).
+
+
+===============================================================================
+[11] DETECTOR 2 - USERNAME ENUMERATION   (detectors/user_enumeration.py)
+===============================================================================
+
+QUESTION: Did one IP try at least K DIFFERENT usernames?
+DEFAULT:  K = 5 distinct usernames (over the whole log).
+
+Why it matters: a real user tries THEIR account. An attacker runs a dictionary:
+admin, test, oracle, guest, ubuntu, postgres, ...
+
+   IP 187.141.143.180 tried:
+   root, eoor, butter, redhat, oracle, postgres, nagios, www, ... (28 total)
+   ----> 28 >= 5  ----> ALERT
+
+   IP 10.0.1.20 tried:
+   alice, alice, alice
+   ----> 1 distinct  ----> no alert (same name repeated is not enumeration)
+
+Events considered: failed attempts AND "Invalid user" notices.
+Extra evidence shown: share of names that DO NOT EXIST on the server
+(e.g. "24 of them (86%) do not exist") - a strong sign of guessing.
+
+SEVERITY:
+    LOW     K   ... 2K-1 distinct names   (5-9)
+    MEDIUM  2K  ... 4K-1                   (10-19)
+    HIGH    4K or more                     (20+)
+
+
+===============================================================================
+[12] DETECTOR 3 - POTENTIAL ACCOUNT COMPROMISE   (detectors/compromise.py)
+===============================================================================
+
+QUESTION: Did an IP LOG IN SUCCESSFULLY right after failing several times?
+DEFAULT:  at least M = 3 failures within the previous T = 10 minutes.
+SEVERITY: always CRITICAL (this is the "the attack worked" pattern).
+
+   Same IP, timeline:
+
+   06:00 FAIL  06:01 FAIL  06:02 FAIL  06:03 FAIL  06:04 FAIL   06:07 SUCCESS
+     x           x           x           x           x             V
+     |<---------------- within 10 minutes before the success -------->|
+     5 failures >= 3  ===> CRITICAL ALERT "Successful password login as 'root'
+                                          after 5 failed attempts"
+
+   Case that does NOT alert (success too late):
+
+   06:00 FAIL  06:01 FAIL  06:02 FAIL  ................  06:30 SUCCESS
+     x           x           x                               V
+     |<-- these are older than 10 min at 06:30 --> removed   0 failures left
+                                                              -> no alert
+
+   Case that does NOT alert (no failures before):
+
+   09:32 SUCCESS (fztu from 119.137.62.142)   -> 0 failures -> no alert
+
+The alert also says whether the SAME account was being guessed ("likely
+credential compromise") or a DIFFERENT one ("investigate credential reuse").
+
+A CRITICAL alert is an INVESTIGATION TRIGGER, not proof: a real user who
+mistyped a password 3 times would look the same. The analyst must confirm.
+
+
+===============================================================================
+[13] OPTIONAL DETECTOR - MACHINE LEARNING (detectors/anomaly_detector.py)
+===============================================================================
+
+Off by default. Enable with  --ml  or  Settings > Machine-learning ...
+Needs scikit-learn. Skipped automatically if fewer than 8 IPs exist.
+
+IDEA: describe each IP by 8 numbers, then ask an IsolationForest model
+"which IPs look very different from the others?".
+
+   IP               attempts failures successes users fail% invalid% rate breakin
+   183.62.140.253      286      286       0       10   100%    ...     28/m  ...
+   119.137.62.142        1        0       1        1     0%    ...     ...   ...
+   ...
+
+   IsolationForest: builds 200 random trees; points that get isolated with
+   very few splits are "outliers" (anomalies).
+
+          normal IPs:  o o o o o o o o o
+          outliers:                         X (very different)   X
+
+Results are NOT added to the alert count. They are shown separately and
+compared with the rules:
+
+      both      : IPs flagged by ML and by the rules
+      ml_only   : IPs only ML finds unusual   (leads worth a look)
+      rules_only: IPs only the rules flag
+
+IMPORTANT: "unusual" does not mean "malicious". On SSH_2k.log, ML flags
+119.137.62.142 - the only IP that logged in successfully - simply because it
+is different from 29 attacking IPs.
+
+
+===============================================================================
+[14] SEVERITY LEVELS AND THE OVERALL SECURITY STATUS
+===============================================================================
+
+   Severity   Colour   Meaning                          Typical source
+   --------   ------   ------------------------------   -----------------------
+   LOW        Blue     worth reviewing                  small enumeration
+   MEDIUM     Yellow   threshold exceeded               normal brute force
+   HIGH       Orange   intense or privileged targeting  big attack / root
+   CRITICAL   Red      possible successful intrusion    compromise rule
+
+Overall security status (shown at the top of the dashboard and reports):
+
+     any CRITICAL alert?  --yes--> CRITICAL   (red)
+            | no
+     any HIGH alert?      --yes--> HIGH RISK  (orange)
+            | no
+     any alert at all?    --yes--> ELEVATED   (yellow)
+            | no
+                                   SECURE     (green)
+
+
+===============================================================================
+[15] STEP E - STATISTICS   (analysis/statistics.py)
+===============================================================================
+
+All entries are converted ONCE into a pandas DataFrame (a table, one row per
+event). Every chart, table and report reads from that same table.
+
+   timestamp           event_type        source_ip       username  is_failure ...
+   2024-12-10 06:55:46 invalid_user      173.234.31.186  webmaster False
+   2024-12-10 06:55:48 failed_password.. 173.234.31.186  webmaster True
+   ...
+
+What is calculated:
+   - totals: lines, events, attempts, failed, successful, invalid-user attempts
+   - failure rate %, success/failure ratio
+   - % of failures that targeted NON-EXISTENT usernames
+   - unique source IPs, suspicious IPs (IPs with at least one alert)
+   - top 10 IPs by failed attempts
+   - most targeted usernames
+   - attempts per hour of day (0-23)
+   - activity over time (bucket size chosen automatically: 5 min, 15 min,
+     1 h, 6 h or 1 day depending on the time span of the log)
+   - heatmap: day of week x hour
+   - per-IP investigation profile with behaviour indicators, for example:
+        "Successful login after N failures"         (critical)
+        "Targeted the privileged 'root' account"     (high)
+        "Tried N distinct usernames"                 (high)
+        "Failure rate 100%"                          (medium)
+        "Automated tempo: up to N attempts/minute"   (medium)
+        "Reverse DNS mismatch (POSSIBLE BREAK-IN)"   (low)
+
+Charts for reports (analysis/visualizations.py, matplotlib, saved as PNG in
+reports/charts/):
+   auth_activity_over_time.png     hourly_distribution.png
+   top_attacking_ips.png           top_targeted_usernames.png
+   success_vs_failure.png          alert_severity_distribution.png
+   activity_heatmap.png
+
+Colours were chosen to stay distinguishable for colour-blind readers
+(failed = red, successful = aqua, single series = blue) and every multi-series
+chart has a legend, so meaning never depends on colour alone.
+
+
+===============================================================================
+[16] STEP F - REPORTS AND EXPORTS   (reports/report.py, reports/exporters.py)
+===============================================================================
+
+   AnalysisResult
+        |
+        +--> charts (7 PNG files)  -----------------------------+
+        |                                                       |
+        +--> Markdown report  (.md)  links to the PNG files     |
+        |                                                       |
+        +--> HTML report (.html) -- charts EMBEDDED inside <----+
+        |       (one self-contained file: easy to archive or e-mail)
+        |
+        +--> alerts JSON     (all alerts + metadata + ML anomalies)
+        +--> statistics CSV  (metric,value pairs)
+
+The report has 13 sections:
+    1 Executive summary            8  Top targeted usernames
+    2 Analysis metadata            9  Alerts grouped by severity
+    3 Original log file info       10 All charts
+    4 SHA-256 hash                 11 Three security recommendations
+    5 Parsing statistics           12 Detection configuration
+    6 Authentication statistics    13 Limitations
+    7 Top 10 suspicious IPs
+
+The 3 recommendations always included:
+    1. Use SSH key-based authentication  (PasswordAuthentication no)
+    2. Disable root SSH login            (PermitRootLogin no)
+    3. Rate-limit repeated attempts      (MaxAuthTries, fail2ban) - AFTER an
+       analyst validates. SSH Sentinel never blocks anything itself.
+
+Safety: every value taken from the log is HTML-escaped (a username like
+"<script>" is shown as text, never executed). CSV exports neutralise
+spreadsheet formulas (a cell starting with = + - @ gets a leading ').
+
+Example files already generated from SSH_2k.log:
+    reports/generated/example_report.html     example_report.md
+    reports/generated/example_alerts.json     example_statistics.csv
+
+
+===============================================================================
+[17] THE DASHBOARD (STREAMLIT) - PAGES AND HOW IT STAYS FAST
+===============================================================================
+
+Start it:   streamlit run app.py     then open  http://localhost:8501
+
+   +--------------------+-------------------------------------------------+
+   | SSH SENTINEL       |  Overview Dashboard                [HIGH RISK]  |
+   |                    |                                                 |
+   | > Overview         |  [lines] [attempts] [success] [failed] [invalid]|
+   |   Log Explorer     |  [alerts] [critical] [IPs] [suspicious] [status]|
+   |   Threat Detection |                                                 |
+   |   IP Investigation |  ~~~~~~~ activity over time chart ~~~~~~~~~~~~  |
+   |   Analytics        |                                                 |
+   |   Reports          |  [ failed vs success ]  [ severity bars ]       |
+   |   Live Monitor     |  [ top 10 IPs        ]  [ top usernames ]       |
+   |   Settings         |                                                 |
+   |                    |  Recent security alerts                         |
+   | Data source:       |  HIGH  SSH Brute Force  183.62.140.253  ...     |
+   | SSH_2k.log         |  ...                                            |
+   | SHA-256: 1e49...   |                                                 |
+   +--------------------+-------------------------------------------------+
+
+THE 8 PAGES
+   1 Overview          10 KPI cards + main charts + recent alerts.
+   2 Log Explorer      upload a .log/.txt, load SSH_2k.log or the synthetic
+                       sample; search by IP or username; filter by event
+                       type, outcome, time range; paginated table; show the
+                       original line; export filtered rows to CSV/JSON;
+                       list of parsing errors.
+   3 Threat Detection  severity and rule counters; filter by severity, rule,
+                       IP; alert cards with ID, IP, severity, rule, count,
+                       first/last time, description, recommended action;
+                       table view; ML tab; JSON export.
+   4 IP Investigation  choose an IP (suspicious first); attempts, failures,
+                       successes, usernames, first/last activity, indicators,
+                       timeline, per-minute chart, its alerts, its raw lines,
+                       optional country, JSON export.
+   5 Analytics         8 interactive charts (time, hourly, top IPs, usernames,
+                       failed vs success, invalid vs valid, severity, heatmap)
+                       + suspicious IP table.
+   6 Reports           SHA-256 and evidence info; generate HTML/MD report;
+                       download report, charts ZIP, alerts JSON, stats CSV.
+   7 Live Monitor      follow a growing log file (see section [19]).
+   8 Settings          thresholds, window, year, ML, GeoLite2 path, report
+                       folder, auto-refresh. Validated, saved to
+                       sentinel_settings.json.
+
+HOW IT STAYS FAST (caching)
+
+   Streamlit re-runs the page script on every click. Re-analysing the log
+   each time would be slow, so the result is cached:
+
+      cache key = (file path, file size, file modification time, settings)
+
+      click --> same key?  --YES--> reuse stored AnalysisResult (instant)
+                    |
+                    NO (file changed or settings changed)
+                    v
+               run analyze_file() again and store the new result
+
+   Auto-refresh (optional, in Settings) re-checks the file every N seconds;
+   because file size/time are part of the key, it only re-analyses when the
+   file has really changed.
+
+The dashboard contains NO detection logic: it only calls the shared pipeline
+and draws the results.
+
+
+===============================================================================
+[18] THE COMMAND-LINE INTERFACE (CLI)   (main.py)
+===============================================================================
+
+   python main.py analyze --input data/SSH_2k.log
+   python main.py analyze --input data/SSH_2k.log --threshold 5 --window 10 --users 5
+   python main.py analyze --input data/SSH_2k.log --ml --json-out alerts.json
+   python main.py report  --input data/SSH_2k.log            (md + html + json + csv)
+   python main.py hash    --input data/SSH_2k.log [--verify HASH]
+   python main.py monitor --input data/live_demo.log --interval 2
+
+   Options:
+     --threshold / -t       failures for brute force             default 5
+     --window / -w          window in minutes                    default 10
+     --users / -u           distinct usernames for enumeration   default 5
+     --compromise-failures  failures before success              default 3
+     --year / -y            year for timestamps                  default 2024
+     --ml                   enable machine learning              default off
+     --log-level            DEBUG/INFO/WARNING/ERROR             default WARNING
+
+   Exit codes (useful in scripts):
+     0  no alerts          3  hash mismatch
+     1  alerts found       4  invalid input (bad file, bad number)
+     2  CRITICAL alerts    5  input/output error
+
+   One-shot full run (summary + all reports):
+     python scripts/run_analysis.py --input data/SSH_2k.log --ml
+
+
+===============================================================================
+[19] LIVE MONITORING (TAIL -F MODE)   (monitoring/file_monitor.py)
+===============================================================================
+
+Goal: watch a log file that keeps growing and alert on new attacks, WITHOUT
+re-reading the whole file each time.
+
+The monitor remembers a byte OFFSET (how far it has read):
+
+   file:  [ already read ..................... | new bytes appended ]
+                                               ^
+                                             offset
+   poll: seek(offset) -> read only the new bytes -> offset moves forward
+
+   An incomplete last line (no newline yet) is kept in a buffer and finished
+   on the next poll, so no line is ever cut in half.
+
+Special cases handled safely:
+
+   TRUNCATION  (file became smaller than offset, e.g. emptied)
+      size < offset  --> start again from offset 0
+
+   ROTATION    (log renamed to auth.log.1, new empty auth.log created)
+      file identity (device + inode) changed --> open the new file from 0
+
+   FILE MISSING (between rename and re-create)
+      --> just wait and try again next poll
+
+Each poll:
+   new lines -> same LogParser -> same DetectionEngine -> only alerts whose
+   ID was never seen before are reported as NEW (no repeated spam).
+
+Try it (two terminals):
+   python scripts/simulate_log_growth.py --target data/live_demo.log
+   python main.py monitor --input data/live_demo.log --interval 2
+Or use the dashboard page "Live Monitor".
+
+
+===============================================================================
+[20] OPTIONAL GEOLOCATION (GEOLITE2)   (enrichment/geoip.py)
+===============================================================================
+
+   pip install geoip2
+   download GeoLite2-Country.mmdb (free MaxMind account)
+   put it in  data/geoip/GeoLite2-Country.mmdb   -> found automatically
+   (or choose another path in Settings > GeoLite2 database path)
+
+   The country appears on the IP Investigation page
+   ("Location (offline GeoLite2)"), e.g. 183.62.140.253 -> China.
+   The .mmdb file is NOT redistributed (MaxMind licence; git-ignored).
+
+   - Lookups are 100% offline (local database file, no internet requests).
+   - Private / reserved addresses are labelled "Private / reserved range".
+   - If the package or database is missing, the app keeps working and shows
+     "Geolocation not configured".
+
+
+===============================================================================
+[21] CONFIGURATION AND DEFAULT VALUES   (config.py)
+===============================================================================
+
+   Setting                        Default     Allowed range
+   -----------------------------  ----------  --------------------------
+   Brute-force threshold (N)      5           2 .. 10,000
+   Detection window (T)           10 min      1 .. 10,080 min (7 days)
+   Enumeration threshold (K)      5           2 .. 10,000
+   Compromise min failures (M)    3           1 .. 10,000
+   Log year                       2024        1970 .. 2100
+   ML enabled                     off         on / off
+   ML contamination               0.10        0.01 .. 0.50
+   Report directory               reports/generated
+   Auto-refresh                   off, 30 s   5 .. 3600 s
+
+Why N = 5 and T = 10 min?
+   - A human rarely mistypes a password more than 2-3 times in a row.
+   - It matches common tools: OpenSSH MaxAuthTries = 6,
+     fail2ban sshd maxretry = 5, findtime = 10 min.
+   - On SSH_2k.log, raising N to 10 drops 5 small but clearly automated
+     attackers (see section [24]).
+
+All paths are relative to the project folder: nothing depends on YOUR
+personal folder names.
+
+
+===============================================================================
+[22] SECURITY MEASURES BUILT INTO THE CODE
+===============================================================================
+
+   [x] No eval(), no exec(), no subprocess, no shell commands
+   [x] No passwords, keys or tokens anywhere in the code
+   [x] No hard-coded personal paths; reports store the file NAME only
+   [x] Every file and number from the user is validated
+   [x] Uploads: safe file name, allowed type, size limit, fixed folder
+   [x] Malformed or hostile log lines cannot crash the parser
+   [x] All log content shown as HTML is escaped (anti-XSS)
+   [x] CSV formula injection neutralised
+   [x] Regular expressions are anchored (no catastrophic backtracking)
+   [x] Limits: repeat expansion 10,000; monitor reads 8 MiB per poll
+   [x] Dashboard listens on 127.0.0.1 only; Streamlit telemetry disabled
+   [x] Logging module used for diagnostics
+   [x] No automatic blocking of any IP - a human decides
+
+Bandit (security scanner) result: 0 HIGH, 0 MEDIUM, 3 LOW.
+The 3 LOW are false positives: Bandit sees the word "password" in enum names
+like FAILED_PASSWORD = "failed_password". They are event names, not secrets.
+Explained in security/security-notes.md; raw output in
+security/bandit-report.txt.
+
+
+===============================================================================
+[23] TESTS AND QUALITY CHECKS
+===============================================================================
+
+   pytest                         147 tests, all passing
+   pytest --cov                   98% coverage of core/ and detectors/
+   ruff check .                   no lint problems (PEP 8 + more)
+   bandit -r . -c pyproject.toml  see section [22]
+
+What the tests cover (tests/ folder):
+   test_parser.py           every event type, invalid lines, malformed
+                            timestamps, Feb 29 / leap years, year rollover,
+                            repeated messages, counters, IPv6, bad bytes
+   test_brute_force.py      positive, negative, exact threshold, window edge,
+                            events outside the window, merging, severity
+   test_user_enumeration.py positive, negative, exact distinct threshold
+   test_compromise.py       failures then success, success alone,
+                            success outside the window, other IP
+   test_engine.py           multiple detectors, deduplication, severity
+                            ordering, crashing detector, ML, pipeline
+   test_integrity.py        SHA-256 vs known values, verify, validation
+   test_reports.py          report sections, HTML escaping, JSON/CSV export,
+                            settings, monitoring (rotation/truncation), CLI
+
+
+===============================================================================
+[24] WORKED EXAMPLE: REAL RESULTS ON SSH_2k.log
+===============================================================================
+
+Dataset: Loghub OpenSSH_2k.log  (https://github.com/logpai/loghub)
+         saved as data/SSH_2k.log
+         2,000 lines, 225,216 bytes, one server "LabSZ", 10 Dec 06:55-11:04
+         SHA-256 1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f
+
+   Lines            : 2000 total = 1744 recognised + 256 ignored + 0 errors
+   Auth attempts    : 533  (532 failed = 99.8%, 1 successful)
+   Invalid users    : 139 attempts (26.1% of failures target non-existent users)
+   Source IPs       : 30 unique, 11 suspicious
+   Alerts           : 16  (CRITICAL 0, HIGH 8, MEDIUM 7, LOW 1)
+   Security status  : HIGH RISK
+
+   Top attackers (failed attempts):
+      183.62.140.253   286  ################################################
+      187.141.143.180   80  #############
+      103.99.0.122      46  ########
+      112.95.230.3      26  ####
+      5.188.10.180      20  ###
+
+What it means:
+   - 183.62.140.253 alone made 286 of 532 failures (about 28 per minute),
+     276 of them against "root" -> HIGH brute-force alert.
+   - 187.141.143.180 tried 28 different usernames, 86% of which do not exist
+     -> HIGH enumeration alert (dictionary attack).
+   - The 256 ignored lines are duplicate notices of events already counted
+     ("check pass; user unknown", "input_userauth_request: invalid user").
+   - The single success (user "fztu" from 119.137.62.142 at 09:32:20) had NO
+     failures before it from that IP -> correctly NO CRITICAL alert.
+   - ML flags 119.137.62.142 as unusual because it is the only IP that
+     succeeded: a perfect example of "unusual is not malicious".
+
+Threshold sensitivity (brute-force alerts / IPs):
+
+      N \ T      1 min     10 min     60 min
+       3        14 / 13   14 / 13    14 / 13
+       5        13 / 11   12 / 11    12 / 11     <- default
+      10         6 / 5     7 / 6      7 / 6
+      20         3 / 3     5 / 5      5 / 5
+
+   -> The window length hardly matters here (attacks are short bursts).
+   -> The threshold matters a lot: N = 5 keeps small automated attacks
+      that N = 10 would miss.
+
+The synthetic sample (data/sample_synthetic_ssh.log, fabricated, NOT Loghub)
+adds what SSH_2k.log lacks: a real CRITICAL compromise, a slow attacker that
+the rules miss but ML catches, and harmless typos.
+
+
+===============================================================================
+[25] LIMITATIONS YOU MUST KEEP IN MIND
+===============================================================================
+
+   NAT / proxies     many people behind one IP can look like one attacker;
+                     blocking that IP could lock out innocent users.
+   Distributed       a botnet using 1,000 IPs x 2 tries each stays under
+   attacks           every per-IP threshold.
+   Slow attacks      4 tries every 10 minutes forever never reaches N = 5.
+   Credential        a correct password on the first try leaves no failures,
+   stuffing          so the compromise rule cannot see it.
+   Benign failures   typos, old saved passwords, SSH agents offering many keys.
+   Timestamps        no year, no time zone in syslog; the year is assumed.
+   Dataset           SSH_2k.log = 4 hours, 1 server, 1 legitimate login.
+   ML                anomalies are leads for triage, not confirmed attacks.
+
+Full academic discussion: docs/critical_analysis.md
+
+
+===============================================================================
+[26] QUICK-START CHEAT SHEET
+===============================================================================
+
+   1) Install (Windows PowerShell, inside ssh-sentinel/):
+        py -3 -m venv .venv
+        .venv\Scripts\Activate.ps1
+        pip install -r requirements.txt
+
+      (Linux/macOS: python3 -m venv .venv ; source .venv/bin/activate)
+
+   2) Dashboard:
+        streamlit run app.py          -> http://localhost:8501
+
+   3) Command line:
+        python main.py analyze --input data/SSH_2k.log
+        python main.py report  --input data/SSH_2k.log
+        python main.py hash    --input data/SSH_2k.log
+
+   4) Everything at once:
+        python scripts/run_analysis.py --input data/SSH_2k.log --ml
+
+   5) Quality checks:
+        pytest
+        ruff check .
+        bandit -r . -c pyproject.toml -f txt -o security/bandit-report.txt
+
+
+===============================================================================
+[27] GLOSSARY
+===============================================================================
+
+   Alert            A finding raised by a detection rule.
+   Brute force      Guessing passwords by trying many times.
+   CRITICAL         Highest severity: a login succeeded after an attack.
+   Dataclass        A Python class that mainly holds data (LogEntry, Alert).
+   Deque            Double-ended queue: fast add/remove at both ends; used
+                    for the sliding window.
+   Enumeration      Trying many usernames to find which ones exist.
+   Enum             A fixed list of named values (EventType, Severity...).
+   Evidence         The original log file, protected by its SHA-256 hash.
+   Generator        A function that hands out results one at a time
+                    (memory-efficient parsing).
+   IsolationForest  ML algorithm that finds points easy to "isolate", i.e.
+                    outliers.
+   Loghub           Public collection of real system logs used in research.
+   NAT              Many devices sharing one public IP address.
+   Parser           Code that turns raw text lines into structured data.
+   Pipeline         The fixed sequence validate -> hash -> parse -> detect ->
+                    statistics.
+   SHA-256          Cryptographic fingerprint of a file (64 hex characters).
+   Sliding window   A time window that moves forward with each new event.
+   SOC              Security Operations Center: the team that monitors
+                    and responds to security events.
+   sshd             The SSH server program that writes these logs.
+   Streamlit        Python library used to build the web dashboard.
+   Syslog           Standard Linux log format ("Dec 10 06:55:48 host ...").
+   Threshold        The number that must be reached to raise an alert.
+
+===============================================================================
+                                 END OF GUIDE
+===============================================================================

@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title</title>
+<style>
+  :root { --bg:#0b1120; --panel:#0f1626; --border:#1e293b; --text:#e2e8f0; --muted:#94a3b8;
+          --blue:#3b82f6; --yellow:#eab308; --orange:#f97316; --red:#ef4444; --green:#22c55e; --cyan:#22d3ee; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); line-height:1.55;
+         font-family: "Inter","Segoe UI",system-ui,-apple-system,Roboto,sans-serif; font-size:14px; }
+  .wrap { max-width:1100px; margin:0 auto; padding:40px 28px 60px; }
+  header { display:flex; justify-content:space-between; align-items:flex-start; gap:24px;
+           border-bottom:1px solid var(--border); padding-bottom:24px; margin-bottom:28px; }
+  .brand { font-size:12px; letter-spacing:.18em; text-transform:uppercase; color:var(--cyan); font-weight:700; }
+  h1 { font-size:26px; margin:6px 0 4px; }
+  h2 { font-size:17px; margin:36px 0 12px; padding-bottom:8px; border-bottom:1px solid var(--border); }
+  h3 { font-size:14px; margin:18px 0 8px; }
+  .muted { color:var(--muted); }
+  .mono { font-family:"JetBrains Mono",Consolas,"SFMono-Regular",monospace; font-size:12.5px; word-break:break-all; }
+  .status { padding:10px 18px; border-radius:10px; font-weight:800; letter-spacing:.06em; text-align:center;
+            border:1px solid; white-space:nowrap; }
+  .status small { display:block; font-weight:500; letter-spacing:0; font-size:11px; color:var(--muted); }
+  .status.critical { color:var(--red); border-color:var(--red); background:rgba(239,68,68,.08); }
+  .status.high-risk { color:var(--orange); border-color:var(--orange); background:rgba(249,115,22,.08); }
+  .status.elevated { color:var(--yellow); border-color:var(--yellow); background:rgba(234,179,8,.08); }
+  .status.secure { color:var(--green); border-color:var(--green); background:rgba(34,197,94,.08); }
+  .kpis { display:grid; grid-template-columns:repeat(6,1fr); gap:12px; margin:8px 0 8px; }
+  .kpi { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  .kpi-label { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+  .kpi-value { font-size:22px; font-weight:800; margin-top:4px; }
+  .red { color:var(--red); } .green { color:var(--green); } .orange { color:var(--orange); }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--border);
+          border-radius:10px; overflow:hidden; }
+  th, td { text-align:left; padding:8px 12px; border-bottom:1px solid var(--border); vertical-align:top; }
+  table.kv th { width:34%; color:var(--muted); font-weight:500; }
+  table.grid th { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  tr:last-child th, tr:last-child td { border-bottom:none; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:11px; font-weight:800;
+           letter-spacing:.06em; }
+  .sev-low { background:rgba(59,130,246,.15); color:var(--blue); }
+  .sev-medium { background:rgba(234,179,8,.15); color:var(--yellow); }
+  .sev-high { background:rgba(249,115,22,.15); color:var(--orange); }
+  .sev-critical { background:rgba(239,68,68,.15); color:var(--red); }
+  .alert { background:var(--panel); border:1px solid var(--border); border-left:4px solid; border-radius:8px;
+           padding:12px 16px; margin:10px 0; }
+  .sev-border-low { border-left-color:var(--blue); } .sev-border-medium { border-left-color:var(--yellow); }
+  .sev-border-high { border-left-color:var(--orange); } .sev-border-critical { border-left-color:var(--red); }
+  .alert-head { display:flex; flex-wrap:wrap; gap:16px; font-size:12px; color:var(--muted); }
+  .alert p { margin:8px 0 0; } .action { color:var(--muted); }
+  figure { margin:0 0 20px; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; }
+  figure img { width:100%; height:auto; display:block; border-radius:6px; }
+  figcaption { color:var(--muted); font-size:12px; margin-top:6px; }
+  .rec { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:4px 18px 10px; margin:12px 0; }
+  pre { background:#060a14; border:1px solid var(--border); border-radius:8px; padding:10px 14px; overflow-x:auto;
+        font-family:"JetBrains Mono",Consolas,monospace; font-size:12px; color:#a5f3fc; }
+  ul li { margin:6px 0; }
+  footer { margin-top:44px; padding-top:16px; border-top:1px solid var(--border); color:var(--muted); font-size:12px; }
+  @media (max-width: 800px) { .kpis { grid-template-columns:repeat(2,1fr); } .two { grid-template-columns:1fr; }
+                              header { flex-direction:column; } }
+  @media print { body { background:#fff; color:#111; } .kpi, table, .alert, figure, .rec { background:#fff; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="brand">SSH Sentinel &middot; Security Operations</div>
+      <h1>Security Analysis Report</h1>
+      <div class="muted">Evidence: <span class="mono">$file_name</span> &middot; Generated $generated</div>
+    </div>
+    <div class="status $status_class">$status<small>Overall security status</small></div>
+  </header>
+
+  <div class="kpis">$kpis</div>
+
+  <h2>1. Executive summary</h2>
+  $executive_summary
+
+  <div class="two">
+    <div><h2>2. Analysis metadata</h2>$metadata</div>
+    <div><h2>3. Original log file</h2>$file_info</div>
+  </div>
+
+  <h2>4. SHA-256 integrity hash</h2>
+  <pre>$sha256</pre>
+  <p class="muted">Recompute with <span class="mono">python main.py hash --input &lt;file&gt; --verify &lt;hash&gt;</span>,
+     <span class="mono">sha256sum</span> or <span class="mono">Get-FileHash -Algorithm SHA256</span>.</p>
+
+  <div class="two">
+    <div><h2>5. Parsing statistics</h2>$parsing</div>
+    <div><h2>6. Authentication statistics</h2>$auth</div>
+  </div>
+
+  <div class="two">
+    <div><h2>7. Top 10 suspicious IP addresses</h2>$top_ips</div>
+    <div><h2>8. Top targeted usernames</h2>$top_users</div>
+  </div>
+
+  <h2>9. Detected alerts by severity</h2>
+  $alerts
+
+  <h2>10. Charts</h2>
+  $charts
+
+  <h2>11. Security recommendations</h2>
+  $recommendations
+
+  <h2>12. Detection configuration</h2>
+  $configuration
+
+  <h2>13. Limitations of the analysis</h2>
+  <ul>$limitations</ul>
+
+  <footer>SSH Sentinel is a defensive, offline log-analysis tool. It never blocks addresses automatically;
+    every response action requires analyst validation.</footer>
+</div>
+</body>
+</html>

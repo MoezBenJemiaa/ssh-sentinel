@@ -1,0 +1,648 @@
+===============================================================================
+            SSH SENTINEL - EVERY REQUIRED TASK: WHERE IT IS AND HOW IT WORKS
+===============================================================================
+
+This file follows the assignment ("Etape 1", "Etape 2", "Etape 3") task by task.
+For each task you get:
+
+    WHERE   -> the file and line number (file.py:LINE) in the project
+    HOW     -> what the code does, with a small diagram or code extract
+    PROOF   -> the tests that check it, and how to see it yourself
+
+All paths are relative to the ssh-sentinel/ folder.
+Line numbers point to the start of the class or function.
+
+SUMMARY TABLE
+-------------------------------------------------------------------------------
+ Task                                   Main file(s)                     Status
+-------------------------------------------------------------------------------
+ E1.1 Read line by line, generator      core/parser.py:99, :146          DONE
+ E1.2 Regex extraction (re)             core/parser.py:44-79, :260       DONE
+ E1.3 LogEntry / EventType / LogParser  core/models.py:15, enums.py:8,   DONE
+                                        core/parser.py:105
+ E1.4 Error handling + counters         core/parser.py:169,              DONE
+                                        core/models.py:142
+ E1.5 Parser unit tests                 tests/test_parser.py             DONE
+ E2.1 Alert class                       core/models.py:82                DONE
+ E2.2 Abstract Detector (abc)           detectors/base.py:13             DONE
+ E2.3 Three detectors                   detectors/brute_force.py:16      DONE
+                                        detectors/user_enumeration.py:16
+                                        detectors/compromise.py:14
+ E2.4 Efficient sliding window (deque)  detectors/brute_force.py:43      DONE
+ E2.5 --threshold --window --users      main.py:82                       DONE
+ E2.6 DetectionEngine (sort sev, date)  core/detection_engine.py:68      DONE
+ E2.7 Detector unit tests               tests/test_brute_force.py ...    DONE
+ E3.1 pandas statistics                 analysis/statistics.py           DONE
+-------------------------------------------------------------------------------
+
+How the pieces connect (one picture to keep in mind):
+
+   data/SSH_2k.log
+        |
+        |  E1.1  iter_lines()  (pathlib + generator, one line at a time)
+        v
+   LogParser.parse_file()   E1.2 regex   E1.3 classes   E1.4 counters
+        |
+        |  yields LogEntry objects (frozen dataclass, EventType enum)
+        v
+   DetectionEngine.run()                                  E2.6
+        |-- BruteForceDetector       (deque sliding window)  E2.3 / E2.4
+        |-- UserEnumerationDetector                          E2.3
+        `-- CompromiseDetector       (CRITICAL)              E2.3
+        |
+        |  list of Alert, sorted by severity then date        E2.1
+        v
+   entries_to_dataframe() + statistics functions           E3.1
+        |
+        v
+   console (main.py) / dashboard (app.py) / reports
+
+
+===============================================================================
+ETAPE 1 - PARSING THE LOGS
+===============================================================================
+
+-------------------------------------------------------------------------------
+E1.1  "Lecture du fichier" - line by line, with a generator, using pathlib
+-------------------------------------------------------------------------------
+WHERE
+    core/parser.py:20   from pathlib import Path
+    core/parser.py:99   iter_lines(path)        -> the low-level generator
+    core/parser.py:146  LogParser.parse_file()  -> public method, also a generator
+    core/parser.py:159  LogParser.parse_lines() -> generator over any lines
+
+HOW
+    def iter_lines(path: Path, encoding="utf-8"):
+        with path.open("r", encoding=encoding, errors="replace", newline="") as handle:
+            yield from handle            # one line at a time, never the whole file
+
+    def parse_file(self, path):
+        file_path = Path(path)           # pathlib
+        yield from self.parse_lines(iter_lines(file_path, encoding))
+
+    The keyword "yield" makes these functions GENERATORS. Python reads the file
+    lazily: only ONE line is in memory at any time.
+
+        disk file                generator chain                     caller
+     +------------+     +------------+   +-------------+    +----------------+
+     | line 1     | --> | iter_lines | ->| parse_lines | -> | for entry in   |
+     | line 2     |     |  (yield)   |   |  (yield)    |    |   parse_file() |
+     | ...        |     +------------+   +-------------+    +----------------+
+     | line 2000  |       reads one line only when the caller asks for the next
+     +------------+
+
+    errors="replace" means a file with broken bytes (bad encoding) is still
+    read: unreadable bytes become "?" instead of crashing.
+    Nowhere in the code is file.read() or readlines() used on the log.
+
+PROOF
+    tests/test_parser.py:180  test_parse_file_is_a_generator
+                              (checks that parse_file returns a generator)
+    tests/test_parser.py:200  test_undecodable_bytes_do_not_crash
+
+
+-------------------------------------------------------------------------------
+E1.2  "Extraction par expressions regulieres" (module re)
+-------------------------------------------------------------------------------
+WHERE
+    core/parser.py:44-79   all compiled regular expressions (re.compile)
+    core/parser.py:194     LogParser._parse()   -> reads the header (date, host)
+    core/parser.py:260     classify_message()   -> decides the event type
+
+HOW - two levels of regex
+    Level 1: the HEADER of the line gives the DATE/TIME.
+
+      SYSLOG_HEADER (parser.py:44)
+      Dec 10 06:55:48 LabSZ sshd[24200]: <message>
+      \_month day time_/ \host/ \proc/\pid/
+
+      ISO_HEADER (parser.py:48) also accepted: 2024-03-01T10:00:00 host sshd[1]: ...
+
+    Level 2: the MESSAGE gives the IP, the USERNAME and the EVENT TYPE.
+      Each pattern uses named groups (?P<name>...) so values are read by name.
+
+      FAILED   (parser.py:55)
+        ^Failed (?P<method>\S+) for (?P<invalid>invalid user )?(?P<user>.*?) from <IP> port <N>
+
+        "Failed password for root from 183.62.140.253 port 38926 ssh2"
+                    |method|    |user|      |---- ip ----|      |port|
+
+      ACCEPTED (parser.py:56)
+        ^Accepted (?P<method>\S+) for (?P<user>\S+) from <IP> port <N>
+
+      INVALID_USER (parser.py:57), PAM_FAILURE (:58), TOO_MANY (:62),
+      BREAK_IN (:66), CONNECTION_CLOSED (:70), DISCONNECT (:73),
+      NO_IDENT (:78), SESSION (:79), REPEATED (:54).
+
+    The IP is then checked with the ipaddress module (normalize_ip,
+    parser.py:89): "999.1.1.1" is rejected, IPv6 is accepted.
+
+THE REQUIRED EVENT TYPES AND WHERE EACH IS PRODUCED
+
+    Required by the assignment                  EventType produced
+    ------------------------------------------  ---------------------------------
+    failed password, EXISTING user              FAILED_PASSWORD
+       "Failed password for root from ..."
+    failed password, INVALID user               FAILED_PASSWORD_INVALID_USER
+       "Failed password for invalid user test from ..."
+       (the optional group (?P<invalid>invalid user )? decides between the two)
+    successful login                            ACCEPTED_PASSWORD
+       "Accepted password for fztu from ..."    ACCEPTED_PUBLICKEY / ACCEPTED_OTHER
+
+    OTHER RELEVANT TYPES WE IDENTIFIED (and why - "a justifier"):
+    INVALID_USER        "Invalid user webmaster from X" - the server says the
+                        account does not exist; key signal for enumeration.
+    PAM_AUTH_FAILURE    "pam_unix(sshd:auth): authentication failure; rhost=X"
+                        - present in SSH_2k; recorded as context only, because
+                        the same attempt also writes "Failed password"
+                        (counting both would double the numbers).
+    TOO_MANY_FAILURES   "Disconnecting: Too many authentication failures" -
+                        sshd itself cut off an aggressive client.
+    BREAK_IN_ATTEMPT    "reverse mapping ... POSSIBLE BREAK-IN ATTEMPT!" -
+                        reverse DNS mismatch, common with attack sources.
+    FAILED_PUBLICKEY / FAILED_OTHER   other failure methods (keys, none, ...)
+    CONNECTION_CLOSED, DISCONNECT, NO_IDENTIFICATION
+                        scanners that connect and leave without logging in.
+    SESSION_OPENED / SESSION_CLOSED   a real session started/ended after login.
+
+    In SSH_2k.log the most frequent ones are: Failed password, Invalid user,
+    PAM failure, Received disconnect, POSSIBLE BREAK-IN ATTEMPT - which is why
+    they are covered.
+
+PROOF
+    tests/test_parser.py:16  test_every_supported_event_type (one sample line
+                             PER event type, parametrised -> 16 tests)
+    tests/test_parser.py:24  test_failed_password_fields (date, IP, user, port)
+    tests/test_parser.py:39  test_invalid_user_failure_is_flagged
+    tests/test_parser.py:45  test_accepted_is_success
+    tests/test_parser.py:231 test_ipv6_source
+
+
+-------------------------------------------------------------------------------
+E1.3  "Modelisation objet": LogEntry, EventType, LogParser
+-------------------------------------------------------------------------------
+WHERE
+    core/models.py:14-15   @dataclass(frozen=True, slots=True)  class LogEntry
+    core/enums.py:8        class EventType(StrEnum)
+    core/parser.py:105     class LogParser
+
+HOW
+    LogEntry - an IMMUTABLE dataclass (frozen=True). Once created, no code can
+    change it (entry.username = "x" raises an error). This protects evidence.
+
+        @dataclass(frozen=True, slots=True)
+        class LogEntry:
+            timestamp: datetime
+            event_type: EventType
+            raw_line: str
+            line_number: int
+            hostname, process, pid, source_ip, username, port,
+            auth_method, invalid_user, is_repeat
+        + properties is_failure / is_success / is_auth_attempt, to_dict()
+
+    EventType - an enumeration (StrEnum, a kind of Enum):
+
+        class EventType(StrEnum):
+            FAILED_PASSWORD = "failed_password"
+            FAILED_PASSWORD_INVALID_USER = "failed_password_invalid_user"
+            ACCEPTED_PASSWORD = "accepted_password"
+            ... (16 members)
+        + properties label, is_failure, is_success, is_auth_attempt
+
+    LogParser - the class with a method that RETURNS AN ITERATOR of LogEntry:
+
+        parser = LogParser(year=2024)
+        for entry in parser.parse_file("data/SSH_2k.log"):   # <- iterator
+            print(entry.timestamp, entry.source_ip, entry.event_type)
+
+        Methods: parse_file() (:146), parse_lines() (:159),
+                 parse_line() (:169), reset() (:138); attribute: stats
+
+          +-------------+   creates   +-----------+   has a   +-----------+
+          |  LogParser  |-----------> | LogEntry  |---------->| EventType |
+          | parse_file()|  (many)     | (frozen)  |           |  (enum)   |
+          | stats ------+--+          +-----------+           +-----------+
+          +-------------+  |
+                           v
+                   +-----------------+
+                   | ParseStatistics |
+                   +-----------------+
+
+PROOF
+    tests/test_parser.py:236  test_entry_to_dict_is_serialisable
+    every parser test builds LogParser and reads LogEntry objects
+
+
+-------------------------------------------------------------------------------
+E1.4  "Gestion des erreurs" - bad lines never stop the program + counters
+-------------------------------------------------------------------------------
+WHERE
+    core/parser.py:169   LogParser.parse_line()   -> the safety net
+    core/parser.py:85    class LogParseError       -> our own error type
+    core/models.py:142   class ParseStatistics     -> the counters
+
+HOW
+    parse_line() wraps the real work in try/except and ALWAYS returns
+    (an empty list when the line is bad). It never lets an exception escape:
+
+        self.stats.total_lines += 1
+        if line is empty or starts with "#":   ignored_lines += 1 ; return []
+        try:
+            entries = self._parse(line, line_number)
+        except LogParseError:      -> record_error(...)  ; return []   (bad date..)
+        except Exception:          -> record_error(...)  ; return []   (anything else)
+        if not entries:            -> ignored_lines += 1 ; return []   (not SSH)
+        recognized_lines += 1                                          (OK)
+
+    Every line goes into EXACTLY ONE box:
+
+                          +--> RECOGNISED  (SSH event extracted)
+        one line read ----+--> IGNORED     (empty, CRON, unknown sshd message)
+                          +--> ERROR       (no valid header, impossible date)
+
+        total_lines = recognized_lines + ignored_lines + parse_errors
+
+    Counters available AFTER processing (parser.stats):
+        total_lines, recognized_lines, ignored_lines, parse_errors,
+        events_emitted, event_counts (per type), first/last timestamp,
+        error_samples (first 25 errors: line number + reason),
+        recognition_rate (%).
+
+    Example:
+        parser = LogParser()
+        entries = list(parser.parse_file("data/SSH_2k.log"))
+        parser.stats.total_lines       # 2000
+        parser.stats.recognized_lines  # 1744
+        parser.stats.ignored_lines     # 256
+        parser.stats.parse_errors      # 0
+
+PROOF
+    tests/test_parser.py:92   test_irrelevant_lines_are_ignored
+    tests/test_parser.py:109  test_malformed_lines_count_as_errors
+    tests/test_parser.py:164  test_parsing_counters_on_file
+    See it: python main.py analyze --input data/SSH_2k.log
+            (the "Parsing" block prints the counters)
+
+
+-------------------------------------------------------------------------------
+E1.5  Unit tests (pytest) for the parser
+-------------------------------------------------------------------------------
+WHERE
+    tests/test_parser.py   (+ shared fixtures in tests/conftest.py)
+
+    Required                         Test(s)
+    -------------------------------  ---------------------------------------
+    at least one test per event type test_every_supported_event_type (:16)
+                                     parametrised over ALL 16 EventType values
+                                     + test_failed_password_fields (:24)
+                                     + test_invalid_user_failure_is_flagged (:39)
+                                     + test_accepted_is_success (:45)
+    one test on a malformed line     test_malformed_lines_count_as_errors (:109)
+    one test on counting             test_parsing_counters_on_file (:164)
+
+    Extra tests: year rollover Dec->Jan (:129), Feb 29 and leap years (:116),
+    "message repeated N times" (:66), ISO timestamps (:148), bad bytes (:200),
+    IPv6 (:231), line numbers continue across calls (:186).
+
+RUN
+    pytest tests/test_parser.py -v
+
+
+===============================================================================
+ETAPE 2 - DETECTION ENGINE
+===============================================================================
+
+-------------------------------------------------------------------------------
+E2.1  Class Alert
+-------------------------------------------------------------------------------
+WHERE
+    core/models.py:81-82   @dataclass(frozen=True, slots=True) class Alert
+    core/enums.py:78       class Severity(StrEnum): LOW, MEDIUM, HIGH, CRITICAL
+    core/enums.py:111      class RuleType(StrEnum)
+    core/models.py:70      make_alert_id()
+
+HOW
+    Required field                 Field in Alert
+    -----------------------------  ------------------------------------------
+    severity (LOW..CRITICAL)       severity: Severity
+    rule type                      rule: RuleType  (brute_force,
+                                   user_enumeration, account_compromise,
+                                   ml_anomaly)
+    IP address                     source_ip: str
+    number of events               event_count: int
+    period (start, end)            start_time, end_time: datetime
+    short description              description: str
+    extra (bonus)                  alert_id, recommended_action, usernames,
+                                   details; properties duration, sort_key
+
+    alert_id = prefix + SHA-256(rule|ip|start|end), e.g. "BF-78DB1BF147".
+    The same attack always gets the same ID -> duplicates are easy to remove.
+
+    Severity.rank gives LOW=1, MEDIUM=2, HIGH=3, CRITICAL=4 (used for sorting).
+
+
+-------------------------------------------------------------------------------
+E2.2  Abstract class Detector (module abc)
+-------------------------------------------------------------------------------
+WHERE
+    detectors/base.py:5    from abc import ABC, abstractmethod
+    detectors/base.py:13   class Detector(ABC)
+    detectors/base.py:23   @abstractmethod def detect(self, entries) -> list[Alert]
+
+HOW
+        class Detector(ABC):
+            name: str
+            rule: RuleType
+
+            @abstractmethod
+            def detect(self, entries: Sequence[LogEntry]) -> list[Alert]: ...
+
+    Detector() cannot be created directly (Python raises TypeError):
+    a subclass MUST implement detect().
+
+                         +-------------------+
+                         |  Detector (ABC)   |
+                         | detect() abstract |
+                         +---------+---------+
+              inherits             |              inherits
+        +--------------------------+---------------------------+
+        |                          |                           |
+  BruteForceDetector   UserEnumerationDetector        CompromiseDetector
+                                                (+ AnomalyDetector, ML bonus)
+
+    Helpers shared by all detectors (same file):
+        group_by_ip() (:36)       -> {ip: [entries sorted by time]}
+        distinct_usernames() (:47)
+        require_positive_int() (:56) -> validates thresholds
+
+
+-------------------------------------------------------------------------------
+E2.3  The three concrete detectors
+-------------------------------------------------------------------------------
+
+(a) BruteForceDetector - detectors/brute_force.py:16
+    Rule: at least N failures from ONE IP inside a sliding window of T minutes.
+    Defaults: N = 5 (threshold), T = 10 min (window_minutes).   (:29)
+    Counts only failed attempts (entry.is_failure).               (:39)
+    Severity (:66): HIGH if count >= 5N, or count >= 2N against
+                    root/admin/administrator; otherwise MEDIUM.
+    Sliding window: see E2.4.
+
+(b) UserEnumerationDetector - detectors/user_enumeration.py:16
+    Rule: ONE IP tries at least K DISTINCT usernames.
+    Default: K = 5 (threshold).                                    (:27)
+    Events used: failed attempts + "Invalid user" notices          (:12)
+
+        IP X tried: root, admin, test, oracle, guest  -> 5 distinct >= 5 -> ALERT
+        IP Y tried: alice, alice, alice               -> 1 distinct      -> none
+
+    Severity (:41): LOW if K..2K-1, MEDIUM if 2K..4K-1, HIGH if >= 4K.
+
+(c) CompromiseDetector - detectors/compromise.py:14
+    Rule: a SUCCESSFUL login from an IP that had at least M failures in the
+    previous T minutes. Severity: ALWAYS CRITICAL (maximum).
+    Defaults: M = 3 (min_failures), T = 10 min.                    (:27)
+
+    detect() (:39):
+        for each IP, walk its failures and successes in time order:
+            drop failures older than T from the deque
+            if FAILURE -> add it to the deque
+            if SUCCESS and len(deque) >= M -> CRITICAL alert
+
+        06:00 F   06:01 F   06:02 F   06:03 F   06:07 SUCCESS
+        |<------------ inside 10 min ------------->|  4 >= 3 -> CRITICAL
+
+    The alert also tells if the same account was guessed (likely compromise)
+    or a different one (investigate credential reuse).
+
+
+-------------------------------------------------------------------------------
+E2.4  Efficient sliding window (collections.deque, NOT quadratic)
+-------------------------------------------------------------------------------
+WHERE
+    detectors/brute_force.py:5    from collections import deque
+    detectors/brute_force.py:43   _scan_ip()  -> the sliding window
+    detectors/compromise.py:43    same technique for the compromise rule
+
+HOW (brute_force.py:43, simplified)
+        window = deque()                       # indices of failures in window
+        for index, entry in enumerate(failures):        # failures sorted by time
+            window.append(index)                         # add new one on the right
+            while entry.timestamp - failures[window[0]].timestamp > T:
+                window.popleft()                         # drop too-old on the left
+            if len(window) >= N:
+                -> start a new incident, or EXTEND the current one
+
+    Example N=5, T=10 min, failures at minutes 0,2,4,6,8, then 30,31,32:
+
+     new  deque after cleanup           size
+     ---  ----------------------------  ----
+      0   [0]                            1
+      2   [0,2]                          2
+      4   [0,2,4]                        3
+      6   [0,2,4,6]                      4
+      8   [0,2,4,6,8]                    5   >= 5 -> ALERT (incident starts)
+     30   [30]   (0..8 removed)          1
+     31   [30,31]                        2
+     32   [30,31,32]                     3   no alert
+
+    WHY IT IS NOT QUADRATIC:
+      each failure is append()-ed ONCE and popleft()-ed AT MOST ONCE,
+      and both operations are O(1) on a deque.
+      -> total work O(n) per IP (after one O(n log n) sort by time),
+         instead of O(n^2) for "for each event, recount all others".
+
+    INCIDENT MERGING: while the window keeps overlapping, the same incident is
+    extended -> a 4-hour attack = 1 alert, not 280 alerts. A real gap
+    (> T minutes) starts a new incident = a new alert.
+
+PROOF
+    tests/test_brute_force.py:53  test_separate_bursts_produce_separate_alerts
+    tests/test_brute_force.py:60  test_continuous_attack_is_merged_into_one_alert
+
+
+-------------------------------------------------------------------------------
+E2.5  Parameters on the command line: --threshold, --window, --users (argparse)
+-------------------------------------------------------------------------------
+WHERE
+    main.py:65    build_parser()     -> argparse with sub-commands
+    main.py:82    add_detection()    -> the detection options
+    main.py:42    _bounded_int()     -> refuses out-of-range values
+    main.py:151   _config_from_args() -> builds DetectionConfig
+    config.py     DEFAULT_* constants and DetectionConfig (validated)
+
+HOW
+    Option                     Default   Meaning                  Allowed
+    -------------------------  --------  -----------------------  ----------
+    --threshold, -t  (N)       5         failures for brute force 2..10000
+    --window, -w     (T)       10        window in minutes        1..10080
+    --users, -u      (K)       5         distinct usernames       2..10000
+    --compromise-failures (M)  3         failures before success  1..10000
+    --year, -y                 2024      year for syslog dates    1970..2100
+
+    Why these defaults (documented in README and docs/critical_analysis.md):
+      - a human rarely mistypes a password more than 2-3 times;
+      - same order as standard tools: OpenSSH MaxAuthTries=6,
+        fail2ban maxretry=5 / findtime=10 min;
+      - on SSH_2k.log N=10 would miss 5 small automated attackers.
+
+    The defaults are printed by:   python main.py analyze -h
+
+EXAMPLES
+    python main.py analyze --input data/SSH_2k.log
+    python main.py analyze --input data/SSH_2k.log --threshold 10 --window 5 --users 8
+    python main.py analyze --input data/SSH_2k.log --threshold 1
+        -> refused: "must be between 2 and 10000" (exit code 2 from argparse)
+
+
+-------------------------------------------------------------------------------
+E2.6  Orchestration: class DetectionEngine
+-------------------------------------------------------------------------------
+WHERE
+    core/detection_engine.py:68   class DetectionEngine
+    core/detection_engine.py:76   __init__(detectors)  -> receives the list
+    core/detection_engine.py:86   register(detector)   -> add one more
+    core/detection_engine.py:92   run(entries)         -> executes all
+    core/models.py:103            Alert.sort_key       -> sorting rule
+    core/pipeline.py              build_engine(config) -> creates the 3 detectors
+
+HOW (detection_engine.py:92)
+        for detector in self._detectors:
+            try:
+                found = detector.detect(entries)
+            except Exception:              # one broken detector does not
+                record the error; continue #   stop the others
+            collected.extend(found)
+        unique = remove alerts with the same alert_id
+        alerts = sorted(unique, key=lambda a: a.sort_key)
+
+    sort_key = (-severity.rank, start_time, alert_id)
+               \______________/ \________/
+                 CRITICAL first   then earliest date first
+
+      before sorting                   after sorting
+      MEDIUM  07:10  (brute force)     CRITICAL 08:00  (compromise)
+      CRITICAL 08:00 (compromise)  ->  HIGH     06:55  (brute force)
+      HIGH    06:55  (brute force)     MEDIUM   07:10  (brute force)
+      LOW     06:58  (enumeration)     LOW      06:58  (enumeration)
+
+    Result object DetectionResult (:19): alerts, by_severity, by_rule,
+    critical_count, suspicious_ips, alerts_for_ip(), detector_errors.
+
+    Usage:
+        engine = DetectionEngine([BruteForceDetector(5, 10),
+                                  UserEnumerationDetector(5),
+                                  CompromiseDetector(3, 10)])
+        result = engine.run(entries)
+
+PROOF
+    tests/test_engine.py:67   test_multiple_detectors_all_run
+    tests/test_engine.py:78   test_alert_aggregation_and_deduplication
+    tests/test_engine.py:86   test_severity_ordering_then_time
+    tests/test_engine.py:105  test_failing_detector_is_isolated
+
+
+-------------------------------------------------------------------------------
+E2.7  Unit tests for each detector (hand-built events: positive, negative, edge)
+-------------------------------------------------------------------------------
+WHERE
+    tests/conftest.py   helpers that build LogEntry objects by hand
+                        (fixed IP, user, time) - no log file needed
+
+    Detector          Positive               Negative                 Limit (threshold)
+    ----------------  ---------------------  -----------------------  ------------------------------
+    BruteForce        test_positive_         test_negative_detection_ test_exact_threshold_triggers (:28)
+    tests/test_       detection (:12)        below_threshold (:24)    test_exact_window_boundary_is_
+    brute_force.py                           test_events_outside_     inclusive (:33)
+                                             window_are_not_counted
+                                             (:38)
+    UserEnumeration   test_positive_         test_negative_           test_exact_distinct_user_
+    tests/test_user_  detection (:16)        detection (:24)          threshold (:32)
+    enumeration.py                           test_repeated_same_
+                                             username_is_not_
+                                             enumeration (:28)
+    Compromise        test_failures_         test_success_without_    test_success_after_too_few_
+    tests/test_       followed_by_success    previous_failures (:25)  failures (:30)
+    compromise.py     (:12)                  test_success_outside_    test_success_at_window_edge_
+                                             configured_window (:35)  counts_only_recent_failures (:40)
+
+    Plus: severity levels, IP isolation, merging, unsorted input, invalid
+    parameters, and serialisation.
+
+RUN
+    pytest tests/test_brute_force.py tests/test_user_enumeration.py tests/test_compromise.py -v
+
+
+===============================================================================
+ETAPE 3 - ANALYSIS
+===============================================================================
+
+-------------------------------------------------------------------------------
+E3.1  Statistical analysis with pandas
+-------------------------------------------------------------------------------
+WHERE
+    analysis/statistics.py:35    entries_to_dataframe()  -> LogEntry list -> DataFrame
+    analysis/statistics.py:74    top_failed_ips()
+    analysis/statistics.py:103   hourly_distribution()
+    analysis/statistics.py:85    top_usernames()
+    analysis/statistics.py:294   compute_summary()  -> invalid_user_failure_pct
+
+HOW - first the DataFrame (one row per event):
+
+    timestamp            event_type          source_ip       username  is_failure invalid_user
+    2024-12-10 06:55:48  failed_password_..  173.234.31.186  webmaster True       True
+    2024-12-10 07:02:47  failed_password     183.62.140.253  root      True       False
+    ...
+
+  1) TOP 10 MOST ACTIVE IPs (by failed attempts)          statistics.py:74
+        failed = df[df["is_failure"] & df["source_ip"].notna()]
+        failed.groupby("source_ip").agg(failed_attempts=("event_type","size"),
+                                        distinct_users=("username","nunique"))
+              .sort_values(...).head(10)
+
+        SSH_2k: 183.62.140.253 286 | 187.141.143.180 80 | 103.99.0.122 46 ...
+
+  2) HOURLY DISTRIBUTION of attempts                      statistics.py:103
+        attempts["timestamp"].dt.hour -> groupby("hour") -> failed / successful
+        always 24 rows (0..23), empty hours = 0
+
+        hour  06  07  08  09  10  11
+        fail  ##  ### ### ##  ##  #
+
+  3) MOST TARGETED USERNAMES                              statistics.py:85
+        failed attempts + "Invalid user" notices, grouped by username,
+        an "Invalid user" line and its "Failed password" line for the SAME
+        connection (same PID) are counted once (no double counting, :97)
+        -> columns username, attempts, invalid, source_ips
+
+  4) PROPORTION OF FAILURES ON INVALID USERS              statistics.py:294
+        invalid_failed = (df["is_failure"] & df["invalid_user"]).sum()
+        invalid_user_failure_pct = 100 * invalid_failed / failed
+
+        SSH_2k: 139 of 532 failures = 26.1 %
+
+    Also computed: activity over time, day x hour heatmap, failed vs success,
+    suspicious IP table, per-IP profile (statistics.py:367).
+
+WHERE TO SEE IT
+    CLI:        python main.py analyze --input data/SSH_2k.log
+    Dashboard:  streamlit run app.py   -> pages Overview and Analytics
+    Report:     python main.py report --input data/SSH_2k.log
+                -> reports/generated/*.html (sections 6, 7, 8 + charts)
+
+PROOF
+    tests/test_reports.py (statistics functions, report sections)
+
+
+===============================================================================
+RUN EVERYTHING
+===============================================================================
+    (inside ssh-sentinel/, after activating ..\.venv\Scripts\Activate.ps1)
+
+    pytest                                         all 147 tests
+    pytest --cov=core --cov=detectors              coverage (98 %)
+    python main.py analyze --input data/SSH_2k.log
+    streamlit run app.py
+
+    For the general explanation of the whole system, see HOW_IT_WORKS.txt.
+===============================================================================
